@@ -6,11 +6,11 @@ import torch._dynamo
 import torch.nn.functional as F
 from lm_eval import evaluator
 from tqdm import tqdm
-from transformers import AutoTokenizer, AutoModelForCausalLM
+from transformers import AutoTokenizer
 
 from quantization.hub import LittleBitModel
 from utils.datautils import get_eval_loaders, load_tokenizer
-from utils.utils import from_pretrained_compat_kwargs
+from utils.utils import load_base_model
 
 
 def str2bool(value):
@@ -138,12 +138,7 @@ def main(args):
     # =========================================================================
     if args.fp_eval:
         print(f"INFO: Loading original FP model '{args.model_id}' for baseline evaluation.")
-        model = AutoModelForCausalLM.from_pretrained(
-            args.model_id,
-            low_cpu_mem_usage=True,
-            trust_remote_code=args.trust_remote_code,
-            **from_pretrained_compat_kwargs(torch_dtype),
-        )
+        model = load_base_model(args.model_id, torch_dtype, args.trust_remote_code)
         print("FP model loaded.")
 
     # =========================================================================

@@ -10,12 +10,15 @@ from typing import Dict, List, Optional, Tuple
 
 import torch
 import torch.nn as nn
+import transformers
+from accelerate import init_empty_weights
 from safetensors import safe_open
 from torch.overrides import TorchFunctionMode
 # Import the modeling runtime before constructing a skeleton under torch.device("meta").
 from transformers import AutoConfig, AutoModelForCausalLM, PreTrainedModel
 
 from quantization.modules import LittleBitLinear
+from quantization.modules.experts import convert_experts
 
 __all__ = ['patch_inst', 'load_quantized_model', 'apply_littlebit_patch', 'get_quant_func_and_mod']
 
@@ -43,21 +46,21 @@ def patch_inst(
     device_map: dict = None,
 ):
     """
-    Recursively patch instances of a model with quantized modules.
+    Recursively patch instances of a model with quantized modules. exclude_names holds full module names.
     """
     if mapping is None:
         from quantization.modules import LittleBitLinear
         mapping = {nn.Linear: LittleBitLinear}
 
     convert_kwargs = convert_kwargs or []
-    exclude_names = exclude_names or []
+    exclude_names = set(exclude_names or ())
     device_map = device_map or {}
 
     mapping_chained = ChainMap({}, mapping)
     default_device = device_map.get("", "cpu") if device_map else "cpu"
 
     for name, mod in model.named_modules():
-        if any(ex in name for ex in exclude_names):
+        if name in exclude_names:
             continue
 
         current_kwargs = {}
@@ -110,7 +113,60 @@ def get_quant_func_and_mod(quant_func_name, quant_mod_name):
     return quant_func, quant_mod
 
 
-def apply_littlebit_patch(model: nn.Module, args, do_train: bool = False):
+# Routers pick the experts and indexers pick the tokens sparse attention reads. They are tiny, a wrong choice costs far
+# more than the bits saved, and an indexer's top-k passes no gradient, so it could not recover from binarization.
+_SELECTOR_NAME = re.compile(r"(^|\.)(gate|router|indexer|\w*expert_gate)(\.|$)")
+
+
+def _full_precision_modules(model: nn.Module, args) -> set:
+    """Names of the modules LittleBit must leave alone: output head, routers and indexers, everything outside the text decoder
+    (text-only distillation gives vision and audio towers no signal), and layers too small to shrink."""
+    head = model.get_output_embeddings() if hasattr(model, "get_output_embeddings") else None
+    decoder = model.get_decoder() if hasattr(model, "get_decoder") else None
+    decoder_name = next((n for n, m in model.named_modules() if m is decoder), "") if decoder is not None else ""
+    min_split_dim, residual = getattr(args, "min_split_dim", 8), getattr(args, "residual", False)
+
+    names = set()
+    for name, mod in model.named_modules():
+        outside_decoder = decoder_name and name != decoder_name and not name.startswith(decoder_name + ".")
+        if mod is head or "lm_head" in name or _SELECTOR_NAME.search(name) or outside_decoder:
+            names.add(name)
+        elif type(mod) is nn.Linear:
+            a, b = mod.in_features, mod.out_features
+            # With very few inputs or outputs the scale vectors alone outweigh the bf16 matrix.
+            if LittleBitLinear._compute_eff_bits(a, b, min(min_split_dim, a, b), residual) >= 16:
+                names.add(name)
+    return names
+
+
+def _report_coverage(model: nn.Module):
+    """Print how much of the model is quantized, so an unsupported layer type is never skipped silently."""
+    quantized = sum(m.in_features * m.out_features for m in model.modules() if isinstance(m, LittleBitLinear))
+    skipped = defaultdict(int)
+    head = model.get_output_embeddings() if hasattr(model, "get_output_embeddings") else None
+    for name, mod in model.named_modules():
+        if mod is head or isinstance(mod, (LittleBitLinear, nn.Embedding)):
+            continue
+        for param_name, param in mod.named_parameters(recurse=False):
+            if param.ndim >= 2:
+                skipped[re.sub(r"\.\d+(?=\.|$)", ".*", f"{name}.{param_name}")] += param.numel()
+    total = quantized + sum(skipped.values())
+    print(f"INFO: LittleBit quantizes {100 * quantized / max(total, 1):.1f}% of the weights (embeddings and output head aside).")
+    for name, numel in sorted(skipped.items(), key=lambda kv: -kv[1])[:10]:
+        print(f"INFO:   full precision: {name} ({numel / 1e6:.2f}M)")
+
+
+def auto_model_class(config):
+    """AutoModelForCausalLM, or the multimodal auto class for models registered only there (Mistral 3, Qwen-VL, ...)."""
+    if "AutoModelForCausalLM" not in (getattr(config, "auto_map", None) or {}):
+        for name in ("AutoModelForCausalLM", "AutoModelForMultimodalLM", "AutoModelForImageTextToText"):
+            auto_class = getattr(transformers, name, None)
+            if auto_class is not None and type(config) in auto_class._model_mapping:
+                return auto_class
+    return AutoModelForCausalLM
+
+
+def apply_littlebit_patch(model: nn.Module, args, do_train: bool = False, quantized_names=()):
     """
     A high-level wrapper to apply LittleBit quantization patch to any model.
     This unifies the logic used in main.py (training) and eval.py (inference).
@@ -119,12 +175,15 @@ def apply_littlebit_patch(model: nn.Module, args, do_train: bool = False):
         model: The model to patch (e.g., from AutoModel.from_config).
         args: Namespace containing quantization arguments (quant_func, split_dim, etc.).
         do_train: Whether to initialize for training (SVD decomp) or inference (empty/loading).
+        quantized_names: Modules the checkpoint being loaded stores quantized. They are patched even if the current
+            rules would skip them, so checkpoints made under older rules still load.
     """
     quant_func_name = getattr(args, "quant_func", "STEBinary")
     quant_mod_name = getattr(args, "quant_mod", "LittleBitLinear")
     quant_func, quant_mod = get_quant_func_and_mod(quant_func_name, quant_mod_name)
 
     mapping = {nn.Linear: quant_mod}
+    excluded = _full_precision_modules(model, args) - set(quantized_names)
 
     common_kwargs = {
         "do_train": do_train,
@@ -165,9 +224,12 @@ def apply_littlebit_patch(model: nn.Module, args, do_train: bool = False):
         model,
         mapping=mapping,
         convert_kwargs=convert_kwargs,
-        exclude_names=["lm_head"],
+        exclude_names=excluded,
     )
+    convert_experts(model, quant_mod, skip=lambda name: name in excluded, **common_kwargs)
 
+    if do_train:
+        _report_coverage(model)
     return model
 
 
@@ -303,6 +365,11 @@ class _EmbeddingClones(TorchFunctionMode):
 
 
 def _tie_weights(model, missing, loaded):
+    head = getattr(model.get_output_embeddings(), "weight", None)
+    source = getattr(model.get_input_embeddings(), "weight", None)
+    if head is not source and head in loaded and source in loaded and not torch.equal(head, source):
+        return  # the checkpoint holds two different tables: keep both, as transformers does, whatever the config says
+
     if not (missing and getattr(model.config, "torchscript", False)
             and getattr(model.config.get_text_config(decoder=True), "tie_word_embeddings", True)):
         model.tie_weights()
@@ -397,31 +464,28 @@ def load_quantized_model(model_path: str,
 
     # 1. Create Skeleton Model on Meta Device
     print(f"INFO: Initializing structure for {config.model_type} on meta...")
-    with torch.device("meta"):
-        model = AutoModelForCausalLM.from_config(config, trust_remote_code=trust_remote_code)
+    # Buffers stay real: checkpoints do not hold the non-persistent ones (rotary frequencies, embedding scales, ...),
+    # and only the model's own __init__ knows their values.
+    with init_empty_weights(include_buffers=False):
+        model = auto_model_class(config).from_config(config, trust_remote_code=trust_remote_code)
 
-    model.to_empty(device="cpu")
+    for module in model.modules():
+        for name, param in module._parameters.items():
+            if param is not None and param.is_meta:
+                module._parameters[name] = nn.Parameter(torch.zeros_like(param, device="cpu"),
+                                                        requires_grad=param.requires_grad)
 
-    print("INFO: Cleaning uninitialized memory and fixing buffers...")
-    for param in model.parameters():
-        param.data.zero_()
+    # 2. Load Weights
+    print("INFO: Loading state dictionary...")
+    state_dict, was_unpacked = _load_and_process_state_dict(model_path, torch_dtype)
 
-    for name, module in model.named_modules():
-        if "rotary_emb" in name.lower() or "rope" in name.lower():
-            if hasattr(module, 'inv_freq'):
-                module.__init__(config=config) if 'config' in module.__init__.__code__.co_varnames else module.__init__(
-                    module.dim, module.max_position_embeddings, module.base)
-
-    # 2. Patch Model Structure
+    # 3. Patch Model Structure
     if not hasattr(quant_args, "model_id") or not quant_args.model_id:
         quant_args.model_id = model_path
 
     print("INFO: Applying quantization patch...")
-    model = apply_littlebit_patch(model, quant_args, do_train=False)
-
-    # 3. Load Weights
-    print("INFO: Loading state dictionary...")
-    state_dict, was_unpacked = _load_and_process_state_dict(model_path, torch_dtype)
+    quantized_names = {key[:-len(".U")] for key in state_dict if key.endswith(".U")}
+    model = apply_littlebit_patch(model, quant_args, do_train=False, quantized_names=quantized_names)
 
     # Load into model
     missing, unexpected = model.load_state_dict(state_dict, strict=False, assign=True)
@@ -504,6 +568,7 @@ def load_quantized_model(model_path: str,
 
     print(f"INFO: Moving model to {target_device}...")
     model.to(target_device)
+    model.eval()  # like from_pretrained: no dropout, and only the experts in use run
 
     print(f"Model ready on {target_device}")
     return model

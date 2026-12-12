@@ -143,7 +143,7 @@ def get_eval_loaders(name, tokenizer):
 
 def get_wikitext2_train(tokenizer, seed=0, seqlen=2048):
     dataset = load_dataset(
-        "wikitext",
+        "Salesforce/wikitext",
         "wikitext-2-raw-v1",
         split="train",
     )
@@ -208,7 +208,7 @@ def get_c4_train(tokenizer, seed=0, seqlen=2048):
         },
     )
     _wikitext_dataset = load_dataset(
-        "wikitext",
+        "Salesforce/wikitext",
         "wikitext-2-raw-v1",
         split="test",
     )
@@ -275,12 +275,12 @@ def get_c4_wiki_train(tokenizer, seed=0, seqlen=2048):
         },
     )
     _wikitext_dataset_train = load_dataset(
-        "wikitext",
+        "Salesforce/wikitext",
         "wikitext-2-raw-v1",
         split="train",
     )
     _wikitext_dataset_eval = load_dataset(
-        "wikitext",
+        "Salesforce/wikitext",
         "wikitext-2-raw-v1",
         split="test",
     )
@@ -351,7 +351,7 @@ def get_c4_wiki_train(tokenizer, seed=0, seqlen=2048):
 
 def get_wikitext2(tokenizer, seqlen=2048):
     testdata = load_dataset(
-        "wikitext",
+        "Salesforce/wikitext",
         "wikitext-2-raw-v1",
         split="test",
     )

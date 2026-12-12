@@ -13,14 +13,14 @@ import torch
 import torch.nn as nn
 from datasets import load_from_disk
 from transformers import default_data_collator
-from transformers import AutoModelForCausalLM, AutoTokenizer, TrainingArguments, set_seed
+from transformers import AutoTokenizer, TrainingArguments, set_seed
 from transformers.integrations.deepspeed import HfDeepSpeedConfig
 
 from quantization.utils import apply_littlebit_patch
 from utils.datautils import prepare_dataset, load_tokenizer
 from utils.kd_utils import KDTrainer
 from utils.misc import setup_logger
-from utils.utils import from_pretrained_compat_kwargs, prepare_model_for_training, print_trainable_parameters
+from utils.utils import load_base_model, prepare_model_for_training, print_trainable_parameters
 
 logger = setup_logger(__name__)
 
@@ -134,13 +134,7 @@ def get_training_arguments(args, save_dir):
 
 
 def load_student_model(args, device_map, torch_dtype):
-    model = AutoModelForCausalLM.from_pretrained(
-        args.model_id,
-        device_map="cpu",
-        low_cpu_mem_usage=True,
-        trust_remote_code=args.trust_remote_code,
-        **from_pretrained_compat_kwargs(torch_dtype),
-    )
+    model = load_base_model(args.model_id, torch_dtype, args.trust_remote_code, device_map="cpu")
     model.config.use_cache = False
     prepare_model_for_training(model)
 
@@ -160,11 +154,7 @@ def load_teacher_model(args, num_gpus, torch_dtype, config_path="configs/zero3_i
 
     _ = HfDeepSpeedConfig(config)
 
-    teacher_model = AutoModelForCausalLM.from_pretrained(
-        args.model_id,
-        trust_remote_code=args.trust_remote_code,
-        **from_pretrained_compat_kwargs(torch_dtype),
-    )
+    teacher_model = load_base_model(args.model_id, torch_dtype, args.trust_remote_code)
     teacher_model.eval()
     for param in teacher_model.parameters():
         param.requires_grad = False
@@ -313,7 +303,9 @@ def save_artifacts(trainer, model, tokenizer, save_dir, args):
                 if "packed" not in k and "shape" not in k and v.dtype == torch.float32:
                     final_cpu_state_dict[k] = v.to(torch.bfloat16)
 
-            unwrapped_model.save_pretrained(save_dir, state_dict=final_cpu_state_dict, safe_serialization=True)
+            # Keep the module names: transformers 5.x would rename keys to the base model's original layout.
+            unwrapped_model.save_pretrained(save_dir, state_dict=final_cpu_state_dict, safe_serialization=True,
+                                            save_original_format=False)
             tokenizer.save_pretrained(save_dir)
 
             logger.info("Artifacts saved successfully.")

@@ -8,6 +8,9 @@ Official implementation of **LittleBit** from NeurIPS 2025 and **LittleBit-2** f
 
 </div>
 
+> [!NOTE]
+> This is an unofficial fork of [SamsungLabs/LittleBit](https://github.com/SamsungLabs/LittleBit), not affiliated with or endorsed by Samsung. It extends the code to recent architectures; see [Changes in this fork](#changes-in-this-fork). The method, the papers and the original code are the work of their authors.
+
 ---
 
 ## Papers
@@ -41,6 +44,27 @@ LittleBit supports these model families:
 - Qwen2.5, QwQ, and Qwen3
 - Gemma 2 and Gemma 3
 
+This fork also handles other text-generating models that `transformers` 5.x can load, including mixture-of-experts and multimodal ones. Training starts by printing the share of weights it quantizes and the largest ones it leaves in full precision. Read that line first: a model with custom layers may be covered only in part.
+
+## Changes in this fork
+
+- **Mixture-of-experts**: `transformers` 5.x stores experts as 3D parameters, which the original code skipped without a warning. Each expert is now a `LittleBitLinear` (`quantization/modules/experts.py`).
+- **Left in full precision**: routers, sparse-attention indexers, vision and audio towers, the output head, and layers too small to shrink. Checkpoints that quantized some of these still load.
+- **Multimodal models** that `AutoModelForCausalLM` does not accept. Distillation uses text only.
+- **Already quantized releases** in FP8, MXFP4 or compressed-tensors are dequantized on load. GPTQ, AWQ and similar formats are refused; use the original release.
+- **Checkpoint loading**: non-persistent buffers keep the values the model computes, weight names are no longer rewritten on save, an output head that differs from the embeddings is kept, and loaded models are in eval mode.
+- **Fixes**: `main.py` and `eval.py` run on the pinned `transformers` 4.51 again, and WikiText loads under its current Hub name.
+
+### What was tested
+
+Tiny, randomly initialized versions of 79 models (Qwen4 MoE, GLM, DeepSeek V3, gpt-oss, Gemma 4, Mistral Large 4, Inkling 2, Nemotron-H and others) were quantized, run through a backward pass, saved and reloaded. 78 gave identical logits; the other needs `--trust_remote_code`. Training with `main.py`, with and without ZeRO-3, ran on one GPU with a tiny Qwen4 MoE.
+
+**Not tested**: training a full-size model on these architectures, the resulting quality, and multi-GPU runs. The papers' results do not cover them.
+
+### Hardware
+
+LittleBit is quantization-aware training, not a converter. It keeps the original model in memory as the teacher next to the student and its optimizer state, so training needs far more memory than running the result.
+
 ---
 
 ## Install dependencies
@@ -60,7 +84,11 @@ pip install -r requirements.txt
 ```
 
 > [!IMPORTANT]
-> `requirements.txt` pins `transformers==4.51.*` to reproduce the paper results. `main.py`, Phi attention patching, and `LittleBitModel` also support `transformers` 5.x.
+> `requirements.txt` pins `transformers==4.51.*` to reproduce the paper results. Recent models need 5.x; this fork was tested with 5.27.1. Replace the last command with:
+>
+> ```bash
+> pip install "transformers==5.27.1" accelerate datasets deepspeed lm-eval sentencepiece tqdm tensorboardX wandb
+> ```
 
 ---
 

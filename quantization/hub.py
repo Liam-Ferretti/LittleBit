@@ -246,7 +246,8 @@ class LittleBitModel(nn.Module, PyTorchModelHubMixin):
         # way main.py saves. No auto_map: the quantized model cannot be built by AutoModelForCausalLM.
         for key, value in self._littlebit_config.to_dict().items():
             setattr(self.model.config, key, value)
-        self.model.save_pretrained(save_directory, safe_serialization=True)
+        # Keep the module names: transformers 5.x would rename keys to the base model's original layout.
+        self.model.save_pretrained(save_directory, safe_serialization=True, save_original_format=False)
 
         # Copy tokenizer files from the directory the model came from
         if self._source_dir:

@@ -8,7 +8,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 from datasets import Dataset
-from transformers import AutoModelForCausalLM, GPT2Config, GPT2LMHeadModel
+from transformers import GPT2Config, GPT2LMHeadModel
 
 from utils import datautils
 
@@ -17,7 +17,7 @@ def _run_cli(monkeypatch, model, tokenizer, *args):
     harness = Mock(return_value={"results": {}})
     evaluator = SimpleNamespace(simple_evaluate=harness)
     monkeypatch.setitem(sys.modules, "lm_eval", SimpleNamespace(evaluator=evaluator))
-    monkeypatch.setattr(AutoModelForCausalLM, "from_pretrained", lambda *a, **kw: model)
+    monkeypatch.setattr("utils.utils.load_base_model", lambda *a, **kw: model)
     monkeypatch.setattr(datautils, "load_tokenizer", lambda _, **kw: tokenizer)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     monkeypatch.setattr(sys, "argv", ["eval.py", "--fp_eval", "true", "--zeroshot_task", "boolq", *args])

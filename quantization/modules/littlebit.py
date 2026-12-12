@@ -131,6 +131,28 @@ class LittleBitLinear(nn.Module):
         y = y.reshape(hidden_output_dim)
         return y
 
+    @property
+    def weight(self):
+        """The original weight until it is factorized, then the dense matrix the factors stand for.
+
+        Some models read `layer.weight` next to calling the layer, for its dtype or inside a fused kernel.
+        """
+        original = self._parameters.get("weight")
+        if original is not None or not (self._folded or "U" in self._parameters):
+            return original
+        if self._folded:
+            return self.W_out @ self.W_in
+        if self.U.numel() == 0:  # ZeRO-3 holds the data elsewhere; dtype and device are still right
+            return self.U
+
+        def dense(V, U, v2, v1, u2, u1):
+            return (self.quantize(U) * u1.t() * (v1 * u2)) @ (self.quantize(V) * v2)
+
+        weight = dense(self.V, self.U, self.v2, self.v1, self.u2, self.u1)
+        if self.residual:
+            weight = weight + dense(self.V_R, self.U_R, self.v2_R, self.v1_R, self.u2_R, self.u1_R)
+        return weight
+
     def _compute_forward(self, x, V, U, v2, v1, u2, u1):
         """Helper method to compute the forward pass for both main and residual components."""
         Vq = self.quantize(V.to(x.dtype))
@@ -217,9 +239,7 @@ class LittleBitLinear(nn.Module):
             self.v2_R = create_param(1, self.in_features)
 
         # Delete original weight
-        if hasattr(self, 'weight'):
-            del self.weight
-        self.register_parameter('weight', None)
+        self._parameters['weight'] = None
 
     def _initialize_parameters(self):
         # Only perform actual decomposition when `do_train` is True.
