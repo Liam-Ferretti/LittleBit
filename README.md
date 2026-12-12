@@ -59,7 +59,9 @@ This fork also handles other text-generating models that `transformers` 5.x can 
 
 Tiny, randomly initialized versions of 79 models (Qwen4 MoE, GLM, DeepSeek V3, gpt-oss, Gemma 4, Mistral Large 4, Inkling 2, Nemotron-H and others) were quantized, run through a backward pass, saved and reloaded. 78 gave identical logits; the other needs `--trust_remote_code`. Training with `main.py`, with and without ZeRO-3, ran on one GPU with a tiny Qwen4 MoE.
 
-**Not tested**: training a full-size model on these architectures, the resulting quality, and multi-GPU runs. The papers' results do not cover them.
+One real model, Qwen3-0.6B-Base, was trained and compared with alternatives: see [the result](#result-qwen3-06b-base-at-08-bits-per-weight).
+
+**Not tested**: training a full-size mixture-of-experts or multimodal model, the resulting quality, and multi-GPU runs. The papers' results do not cover them.
 
 ### Hardware
 
@@ -153,6 +155,28 @@ python examples/low_vram/train.py \
 ```
 
 To continue after an interruption, run the same command with `RESUME=outputs/qwen3-0.6b-0.8bit/latents.pt`. The weights are restored; the optimizer state and the schedule restart.
+
+### Result: Qwen3-0.6B-Base at 0.8 bits per weight
+
+One training run of 8 h 10 min on that GPU: 7,808 steps, 32M tokens of C4 and WikiText-2, LittleBit initialization. The model is in the [releases](https://github.com/Liam-Ferretti/LittleBit/releases/tag/qwen3-0.6b-0.8bit).
+
+| Model | File (MB) | WikiText-2 PPL | WikiText-2 bits/byte | C4 bits/byte | 5-task accuracy | Python functions |
+|---|---|---|---|---|---|---|
+| Original, 16-bit | 1192 | 14.41 | 0.89 | 0.95 | 62.5% | 8/8 |
+| GGUF Q4_K_M | 397 | 15.72 | 0.92 | 0.97 | 61.9% | 8/8 |
+| **LittleBit, 0.8 bits** | 356 | 40.23 | 1.23 | 1.25 | 47.8% | 0/8 |
+| GGUF Q3_K_M | 347 | 20.16 | 1.00 | 1.05 | 58.3% | 8/8 |
+| GGUF Q2_K | 296 | 106.24 | 1.55 | 1.59 | 46.0% | 1/8 |
+| SmolLM2-135M, 16-bit | 270 | n/a | 0.97 | 1.02 | 56.6% | 0/8 |
+
+Lower PPL and bits/byte are better. SmolLM2 uses another tokenizer, so compare it by bits/byte. Accuracy is the zero-shot mean of HellaSwag, PIQA, ARC-Easy, WinoGrande and BoolQ, 500 questions each. The last column counts 8 simple functions completed from a docstring. GGUF files were evaluated through `transformers`. Script: `examples/low_vram/compare.py`.
+
+- **For this model, LittleBit was the weaker choice.** GGUF Q3_K_M has about the same file size, needs no training and is better on every measure. A model trained small, SmolLM2-135M, is also better except on code, where both fail. Against the smaller Q2_K, LittleBit has much better perplexity and similar accuracy.
+- **The text is repetitive and often wrong**, and code completion does not work.
+- **The file is 3.4 times smaller, not 20.** The 440M quantized weights take 44 MB; the embedding table stays in 16 bits and takes 311 MB. Small models with large vocabularies gain the least.
+- **Memory in use hardly drops**: 0.98 GB against 1.20 GB, at 29 against 33 tokens per second. The factors are expanded to 16 bits for inference, since this repository has no 1-bit kernels.
+
+This is one small model and one short run. It says little about large models or longer training, which the papers cover.
 
 ## Evaluate a checkpoint
 

@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 import torch
+from safetensors.torch import load_file
 from transformers import LlamaConfig, LlamaForCausalLM
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -43,11 +44,11 @@ QUANT_ARGS = dict(quant_func="STEBinary", quant_mod="LittleBitLinear", residual=
                   kv_factor=1.0, min_split_dim=8, use_itq=False, itq_n_iter=50)
 
 
-def _trained_model():
+def _trained_model(tie_word_embeddings=False):
     torch.manual_seed(0)
     config = LlamaConfig(vocab_size=128, hidden_size=64, intermediate_size=128, num_hidden_layers=2,
                          num_attention_heads=4, num_key_value_heads=2, max_position_embeddings=64,
-                         tie_word_embeddings=False)
+                         tie_word_embeddings=tie_word_embeddings)
     args = argparse.Namespace(model_id="tiny", **QUANT_ARGS)
     return apply_littlebit_patch(LlamaForCausalLM(config).float(), args, do_train=True)
 
@@ -76,6 +77,15 @@ def test_save_writes_a_loadable_checkpoint(tmp_path):
 
     assert json.loads((tmp_path / "littlebit_config.json").read_text())["eff_bit"] == 1.0
     assert (tmp_path / "tokenizer_config.json").exists()
+    LittleBitModel.from_pretrained(str(tmp_path), torch_dtype=torch.float32, device="cpu")
+
+
+def test_tied_embeddings_are_stored_once(tmp_path, monkeypatch):
+    monkeypatch.setattr(torch.Tensor, "cpu", torch.Tensor.clone)  # from a GPU, every .cpu() is a new copy
+    main.save_artifacts(_Trainer(True), _trained_model(tie_word_embeddings=True), _Tokenizer(), str(tmp_path), _args())
+    monkeypatch.undo()
+
+    assert "lm_head.weight" not in load_file(tmp_path / "model.safetensors")
     LittleBitModel.from_pretrained(str(tmp_path), torch_dtype=torch.float32, device="cpu")
 
 

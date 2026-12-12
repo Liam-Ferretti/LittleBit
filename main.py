@@ -306,6 +306,12 @@ def save_artifacts(trainer, model, tokenizer, save_dir, args):
 
             unwrapped_model.config.use_cache = True
 
+            # .cpu() gave tied weights (embeddings and head) a copy each. Store one; loading ties them again.
+            unique = {name for name, _ in unwrapped_model.named_parameters()}
+            for name, _ in unwrapped_model.named_parameters(remove_duplicate=False):
+                if name not in unique:
+                    final_cpu_state_dict.pop(name, None)
+
             for k, v in final_cpu_state_dict.items():
                 if "packed" not in k and "shape" not in k and v.dtype == torch.float32:
                     final_cpu_state_dict[k] = v.to(torch.bfloat16)
