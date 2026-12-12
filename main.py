@@ -66,6 +66,8 @@ def get_args():
     parser.add_argument("--gradient_accumulation_steps", type=int, default=1)
     parser.add_argument("--warmup_ratio", type=float, default=0.03)
     parser.add_argument("--lr", type=float, default=2e-5)
+    parser.add_argument("--optim", type=str, default="adamw_torch",
+                        help="Trainer optimizer name; adamw_bnb_8bit (needs bitsandbytes) keeps its state in 8 bits")
     parser.add_argument("--adam_beta1", type=float, default=0.9)
     parser.add_argument("--adam_beta2", type=float, default=0.999)
     parser.add_argument("--l2l_loss_scale", type=float, default=10.0)
@@ -112,18 +114,23 @@ def get_training_arguments(args, save_dir):
     if use_warmup_steps and args.warmup_ratio >= 1.0:
         raise ValueError("warmup_ratio=1.0 is not supported on transformers 5.x (warmup_steps >= 1 means absolute steps)")
     warmup_kwargs = {"warmup_steps": args.warmup_ratio} if use_warmup_steps else {"warmup_ratio": args.warmup_ratio}
+    # GPUs older than Ampere only emulate bf16, about 10x slower than their fp16. LittleBitLinear has an overflow-safe
+    # fp16 path. DeepSpeed configs choose the precision themselves.
+    emulated_bf16 = (args.ds_config_path is None and torch.cuda.is_available()
+                     and not torch.cuda.is_bf16_supported(including_emulation=False))
     return TrainingArguments(
         per_device_train_batch_size=args.per_device_train_batch_size,
         gradient_accumulation_steps=args.gradient_accumulation_steps,
         num_train_epochs=args.num_train_epochs,
-        bf16=True,
+        bf16=not emulated_bf16,
+        fp16=emulated_bf16,
         logging_steps=1,
         save_strategy="no",
         save_steps=10000,
         output_dir=save_dir,
         learning_rate=args.lr,
         lr_scheduler_type="cosine",
-        optim="adamw_torch",
+        optim=getattr(args, "optim", "adamw_torch"),
         adam_beta1=args.adam_beta1,
         adam_beta2=args.adam_beta2,
         deepspeed=args.ds_config_path,

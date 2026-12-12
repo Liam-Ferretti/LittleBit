@@ -89,6 +89,16 @@ def test_get_training_arguments_warmup_compat_and_validation(tmp_path, monkeypat
     assert not any("warmup_ratio" in rec.getMessage() for rec in caplog.records)
 
 
+@pytest.mark.parametrize("native_bf16,ds_config,expect_fp16", [(True, None, False), (False, None, True),
+                                                              (False, "configs/zero.json", False)])
+def test_fp16_replaces_emulated_bf16(tmp_path, monkeypatch, native_bf16, ds_config, expect_fp16):
+    monkeypatch.setattr(main, "TrainingArguments", lambda *, warmup_steps=0, **kw: SimpleNamespace(**kw))
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda including_emulation=True: including_emulation or native_bf16)
+    args = main.get_training_arguments(_train_args(ds_config_path=ds_config), str(tmp_path))
+    assert (args.fp16, args.bf16) == (expect_fp16, not expect_fp16)
+
+
 @pytest.mark.parametrize("has_dtype,torch_dtype_prop,has_kernels,expected", [
     (False, False, False, {"torch_dtype": torch.bfloat16}),
     (False, False, True, {"torch_dtype": torch.bfloat16, "use_kernels": False}),

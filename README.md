@@ -126,6 +126,34 @@ Adjust the command for common setups:
 - To load a model repository that requires custom code, pass `--trust_remote_code True`.
 - To reuse a prepacked `Dataset.save_to_disk` directory instead of the tokenizer-hash cache, pass `--dataset_dir /path/to/dataset`.
 
+### Train on a small GPU
+
+GPUs older than NVIDIA Ampere only emulate bf16, so without a DeepSpeed config this fork trains them in fp16. `--optim adamw_bnb_8bit` (needs `pip install bitsandbytes`) shrinks the optimizer state.
+
+`examples/low_vram` goes further. It keeps the teacher on the GPU, computes the same loss in chunks and merges the scales before each product. On a 6 GB Quadro RTX 3000, Qwen3-0.6B at 0.8 bits per weight trains with batch 8 x 512 tokens in 4.95 GiB, at about 1,100 tokens per second.
+
+```bash
+python examples/low_vram/prepare_data.py Qwen/Qwen3-0.6B-Base outputs/data 120000
+
+SKIP_FIRST=1 SNAP_EVERY=480 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+python examples/low_vram/train.py \
+	--model_id Qwen/Qwen3-0.6B-Base \
+	--dataset_dir outputs/data \
+	--f_name qwen3-0.6b-0.8bit \
+	--num_train_epochs 0.5 \
+	--per_device_train_batch_size 8 \
+	--lr 2e-4 \
+	--warmup_ratio 0.02 \
+	--l2l_loss_scale 2.5 \
+	--optim adamw_bnb_8bit \
+	--report tensorboard \
+	--quant_func SmoothSign \
+	--residual True \
+	--eff_bit 0.8
+```
+
+To continue after an interruption, run the same command with `RESUME=outputs/qwen3-0.6b-0.8bit/latents.pt`. The weights are restored; the optimizer state and the schedule restart.
+
 ## Evaluate a checkpoint
 
 Evaluate a trained checkpoint on perplexity and zero-shot benchmarks. `eval.py` reads `littlebit_config.json` from the checkpoint directory automatically.
